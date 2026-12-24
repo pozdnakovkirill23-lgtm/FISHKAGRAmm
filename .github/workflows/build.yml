@@ -3,7 +3,8 @@ name: Build FishkaGram APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -11,8 +12,13 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
+    container:
+      image: gradle:9.9.2-jdk17
+      options: --user root
+
     steps:
-      - name: Checkout
+      - name: Checkout FishkaGram
         uses: actions/checkout@v4
 
       - name: Download Telegram source
@@ -22,39 +28,155 @@ jobs:
           ref: master
           path: telegram-src
           submodules: recursive
+          fetch-depth: 1
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+      - name: Install Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Setup Android
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
-            ndk;27.2.12479018
-            cmake;3.22.1
+          export ANDROID_HOME=/opt/android-sdk
+          export ANDROID_SDK_ROOT=/opt/android-sdk
+
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+
+          cd /tmp
+          curl -fL \
+            https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip \
+            -o commandlinetools.zip
+
+          unzip -q commandlinetools.zip
+          mv cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+
+          set +e
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses
+          license_status=${PIPESTATUS[1]}
+          set -e
+          if [ "$license_status" -ne 0 ]; then
+            echo "Android SDK license acceptance failed"
+            exit "$license_status"
+          fi
+
+          sdkmanager --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
 
       - name: Configure FishkaGram
         env:
           FISHKAGRAM_API_ID: ${{ secrets.FISHKAGRAM_API_ID }}
           FISHKAGRAM_API_HASH: ${{ secrets.FISHKAGRAM_API_HASH }}
-        run: python3 scripts/brand.py telegram-src
-
-      - name: Build APK
-        working-directory: telegram-src
+        shell: bash
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon :TMessagesProj_AppStandalone:assembleAfatStandalone
+          set -euo pipefail
 
-      - name: Upload APK
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path("telegram-src")
+
+          api_id = os.environ.get("FISHKAGRAM_API_ID", "").strip()
+          api_hash = os.environ.get("FISHKAGRAM_API_HASH", "").strip()
+
+          if not api_id.isdigit() or not api_hash:
+              raise SystemExit(
+                  "ERROR: Add FISHKAGRAM_API_ID and "
+                  "FISHKAGRAM_API_HASH to GitHub Secrets."
+              )
+
+          props = root / "gradle.properties"
+          text = props.read_text()
+
+          text, count = re.subn(
+              r"(?m)^APP_PACKAGE=.*$",
+              "APP_PACKAGE=com.fishkagram.messenger",
+              text
+          )
+          if count != 1:
+              raise SystemExit("Could not update APP_PACKAGE")
+
+          props.write_text(text)
+
+          build_vars = (
+              root / "TMessagesProj/src/main/java/"
+              "org/telegram/messenger/BuildVars.java"
+          )
+          text = build_vars.read_text()
+
+          text, id_count = re.subn(
+              r"public static int APP_ID = \d+;",
+              f"public static int APP_ID = {api_id};",
+              text
+          )
+
+          text, hash_count = re.subn(
+              r'public static String APP_HASH = "[^"]*";',
+              f'public static String APP_HASH = "{api_hash}";',
+              text
+          )
+
+          if id_count != 1 or hash_count != 1:
+              raise SystemExit("Could not update Telegram API credentials")
+
+          build_vars.write_text(text)
+
+          strings = root / "TMessagesProj/src/main/res/values/strings.xml"
+          text = strings.read_text()
+
+          text, name_count = re.subn(
+              r'(<string name="AppName">).*?(</string>)',
+              r'\1FishkaGram\2',
+              text,
+              count=1
+          )
+
+          if name_count != 1:
+              raise SystemExit("Could not update app display name")
+
+          strings.write_text(text)
+
+          standalone = root / "TMessagesProj_AppStandalone/build.gradle"
+          text = standalone.read_text()
+
+          text, suffix_count = re.subn(
+              r'(?m)^\s*applicationIdSuffix\s+"\.web"\s*\n',
+              '',
+              text
+          )
+
+          if suffix_count < 1:
+              raise SystemExit("Could not find standalone application ID suffix")
+
+          standalone.write_text(text)
+
+          print("FishkaGram configuration completed.")
+          PY
+
+      - name: Build FishkaGram APK
+        working-directory: telegram-src
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gradle --no-daemon \
+            :TMessagesProj_AppStandalone:assembleAfatStandalone \
+            --stacktrace
+
+      - name: Upload FishkaGram APK
         uses: actions/upload-artifact@v4
         with:
           name: FishkaGram-APK
           path: telegram-src/TMessagesProj_AppStandalone/build/outputs/apk/**/*.apk
           if-no-files-found: error
+          retention-days: 7
